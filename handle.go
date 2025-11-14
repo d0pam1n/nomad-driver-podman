@@ -106,6 +106,11 @@ func (h *TaskHandle) runStatsEmitter(ctx context.Context, statsChannel chan *dri
 	h.logger.Debug("Starting statsEmitter", "container", h.containerID)
 	h.collectionInterval = interval
 	for {
+		if !h.isRunning() {
+			h.logger.Debug("Container is not running anymore, stopping statsEmitter", "container", h.containerID)
+			return
+		}
+
 		select {
 		case <-ctx.Done():
 			h.logger.Debug("Stopping statsEmitter", "container", h.containerID)
@@ -200,11 +205,16 @@ func (h *TaskHandle) runContainerMonitor() {
 	statsChan, errChan := containerStatsBroadcaster.Subscribe()
 
 	for {
+		if !h.isRunning() {
+			h.logger.Debug("Container is not running anymore, stopping monitor", "container", h.containerID)
+			return
+		}
 		select {
 		case <-h.driver.ctx.Done():
 			return
 
 		case allStats := <-statsChan:
+			containerFound := false
 			for _, stats := range allStats {
 				if stats.ContainerID == h.containerID {
 					h.stateLock.Lock()
@@ -212,9 +222,17 @@ func (h *TaskHandle) runContainerMonitor() {
 					// have it available in the stats emitter
 					h.containerStats = *stats
 					h.stateLock.Unlock()
+					containerFound = true
 					break
 				}
 			}
+
+			if !containerFound && h.isRunning() {
+				// Container not found in stats, might be stopped
+				h.logger.Debug("Container stats not found in broadcaster", "container", h.containerID)
+				h.setContainerAsGone()
+			}
+
 		case err := <-errChan:
 			h.logger.Warn("Error from container stats broadcaster", "error", err)
 
@@ -230,36 +248,38 @@ func (h *TaskHandle) runContainerMonitor() {
 				}
 				if gone {
 					h.logger.Debug("Container is not running anymore", "container", h.containerID, "error", statsErr)
-					// container was stopped, get exit code and other post mortem infos
-					inspectData, err := h.podmanClient.ContainerInspect(h.driver.ctx, h.containerID)
-					h.stateLock.Lock()
-					h.completedAt = time.Now()
-					if err != nil {
-						h.exitResult.Err = fmt.Errorf("Driver was unable to get the exit code. %s: %w", h.containerID, err)
-						h.logger.Error("Failed to inspect stopped container, can not get exit code", "container", h.containerID, "error", err)
-						h.exitResult.Signal = 0
-					} else {
-						h.exitResult.ExitCode = int(inspectData.State.ExitCode)
-						if len(inspectData.State.Error) > 0 {
-							h.exitResult.Err = errors.New(inspectData.State.Error)
-							h.logger.Error("Container error", "container", h.containerID, "error", h.exitResult.Err)
-						}
-						h.completedAt = inspectData.State.FinishedAt
-						if inspectData.State.OOMKilled {
-							h.exitResult.OOMKilled = true
-							h.exitResult.Err = fmt.Errorf("podman container killed by OOM killer")
-							h.logger.Error("podman container killed by OOM killer", "container", h.containerID)
-						}
-					}
-
-					h.procState = drivers.TaskStateExited
-					h.stateLock.Unlock()
-					return
+					h.setContainerAsGone()
 				}
-
 				h.logger.Debug("Could not get container stats, unknown error", "error", fmt.Sprintf("%#v", statsErr))
 			}
 
 		}
 	}
+}
+
+func (h *TaskHandle) setContainerAsGone() {
+	// container was stopped, get exit code and other post mortem infos
+	inspectData, err := h.podmanClient.ContainerInspect(h.driver.ctx, h.containerID)
+	h.stateLock.Lock()
+	h.completedAt = time.Now()
+	if err != nil {
+		h.exitResult.Err = fmt.Errorf("Driver was unable to get the exit code. %s: %w", h.containerID, err)
+		h.logger.Error("Failed to inspect stopped container, can not get exit code", "container", h.containerID, "error", err)
+		h.exitResult.Signal = 0
+	} else {
+		h.exitResult.ExitCode = int(inspectData.State.ExitCode)
+		if len(inspectData.State.Error) > 0 {
+			h.exitResult.Err = errors.New(inspectData.State.Error)
+			h.logger.Error("Container error", "container", h.containerID, "error", h.exitResult.Err)
+		}
+		h.completedAt = inspectData.State.FinishedAt
+		if inspectData.State.OOMKilled {
+			h.exitResult.OOMKilled = true
+			h.exitResult.Err = fmt.Errorf("podman container killed by OOM killer")
+			h.logger.Error("podman container killed by OOM killer", "container", h.containerID)
+		}
+	}
+
+	h.procState = drivers.TaskStateExited
+	h.stateLock.Unlock()
 }

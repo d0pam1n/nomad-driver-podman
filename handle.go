@@ -203,6 +203,7 @@ func (h *TaskHandle) runContainerMonitor() {
 	}
 
 	statsChan, errChan := containerStatsBroadcaster.Subscribe()
+	defer containerStatsBroadcaster.CancelSubscription(statsChan, errChan)
 
 	for {
 		if !h.isRunning() {

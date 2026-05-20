@@ -203,10 +203,12 @@ func (c *API) ContainerStatsStream(ctx context.Context) {
 			dec := json.NewDecoder(res.Body)
 			var stats AllContainerStats
 			if err := dec.Decode(&stats); err != nil {
+				res.Body.Close()
 				c.logger.Error("Error decoding container stats", "error", err)
 				errChan <- err
 				continue
 			}
+			res.Body.Close()
 			select {
 			case statsChan <- stats.Stats:
 			default:
